@@ -1,0 +1,19 @@
+{
+  "name": "gestao-agua-prototipo",
+  "version": "1.0.0",
+  "description": "Protótipo acadêmico de gestão de consumo de água com MySQL e simulador de hidrômetros",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "preparar-demo": "node scripts/preparar-demo.js",
+    "simular-consumo": "node scripts/simular-consumo.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-session": "^1.18.1",
+    "helmet": "^8.0.0",
+    "mysql2": "^3.12.0"
+  }
+}
