@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const session = require('express-session');
+const MySQLStore = require('express-mysql-session')(session);
 const bcrypt = require('bcryptjs');
 const helmet = require('helmet');
 const pool = require('./db');
@@ -8,6 +9,22 @@ const { simularConsumo, verificarMetasExcedidas } = require('./simulador');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+
+// O Render fica atrás de um proxy HTTPS. Esta configuração permite que o Express
+// reconheça o protocolo original e envie cookies de sessão seguros em produção.
+if (process.env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
+
+// As sessões ficam no mesmo banco do Aqualyse, em uma tabela separada das tabelas acadêmicas.
+const sessionStore = new MySQLStore({
+  clearExpired: true,
+  checkExpirationInterval: 15 * 60 * 1000,
+  expiration: 8 * 60 * 60 * 1000,
+  schema: {
+    tableName: 'aqualyse_sessions'
+  }
+}, pool);
 const ADMIN = 'Admin_Empresa';
 const PERFIS = ['Admin_Empresa', 'Gestor', 'Operador'];
 const ADDRESS_FIELDS = ['logradouro', 'numero', 'complemento', 'bairro', 'cidade', 'uf', 'cep'];
@@ -82,6 +99,7 @@ app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: false }));
 app.use(session({
   name: 'gestao_agua.sid',
+  store: sessionStore,
   secret: process.env.SESSION_SECRET || 'chave-local-apenas-para-desenvolvimento',
   resave: false,
   saveUninitialized: false,
@@ -1677,9 +1695,20 @@ async function verifyDatabaseConnection() {
   }
 }
 
-function start() {
+async function start() {
+  try {
+    await sessionStore.onReady();
+    console.log('Armazenamento persistente de sessões preparado no banco de dados.');
+  } catch (error) {
+    console.error('[Sessões] Não foi possível preparar a tabela de sessões no banco de dados.');
+    console.error(error.message);
+    await pool.end().catch(() => {});
+    process.exitCode = 1;
+    return;
+  }
+
   const server = app.listen(PORT, () => {
-    console.log('Aqualyse disponível em http://localhost:' + PORT);
+    console.log('Aqualyse disponível na porta ' + PORT);
     verifyDatabaseConnection();
   });
   server.on('error', (error) => {
