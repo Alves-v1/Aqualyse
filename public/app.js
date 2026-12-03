@@ -4,7 +4,9 @@ let currentPage = 'dashboard';
 let alertStatusFilter = 'pending';
 let alertFilterMonth = '';
 let alertFilterYear = '';
+let alertLevelFilter = '';
 let showInspectionHistory = false;
+let inspectionStatusFilter = 'active';
 let showTaskHistory = false;
 let simulationTimer = null;
 let alertBadgeTimer = null;
@@ -14,6 +16,9 @@ let lastRecoveryNotifiedEmail = '';
 let simulationActive = false;
 let simulationAccelerated = false;
 let simulationTickInFlight = false;
+let simulationStatusTimer = null;
+let simulationStatusInFlight = false;
+let lastSimulationEvent = '';
 let alertSoundEnabled = true;
 let consumptionRefreshTimer = null;
 let consumptionUnitId = null;
@@ -585,9 +590,12 @@ function renderApp(page = 'dashboard') {
   });
   refreshAlertBadge();
   alertBadgeTimer = window.setInterval(refreshAlertBadge, 15000);
+  startSimulationStatusSync();
   document.getElementById('logout-button').addEventListener('click', async () => {
-    if (simulationTimer) { window.clearInterval(simulationTimer); simulationTimer = null; simulationActive = false; simulationAccelerated = false; }
+    if (simulationTimer) { window.clearInterval(simulationTimer); simulationTimer = null; }
+    simulationActive = false;
     if (alertBadgeTimer) { window.clearInterval(alertBadgeTimer); alertBadgeTimer = null; }
+    if (simulationStatusTimer) { window.clearInterval(simulationStatusTimer); simulationStatusTimer = null; }
     try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) {}
     showLogin();
   });
@@ -596,9 +604,15 @@ function renderApp(page = 'dashboard') {
       window.scrollTo(0, previousScrollY);
       const nav = app.querySelector('.main-nav');
       if (nav) nav.scrollLeft = previousNavScrollLeft;
+      if (pendingSectionScroll) {
+        const target = document.getElementById(pendingSectionScroll);
+        if (target) { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); pendingSectionScroll = ''; }
+      }
     });
   });
 }
+
+let pendingSectionScroll = '';
 
 function setContent(title, html) {
   const heading = document.getElementById('page-heading');
@@ -609,6 +623,7 @@ function setContent(title, html) {
     applyPasswordVisibility(content);
     markRequiredFields(content);
     initializeIbgeLocations(content);
+    bindMetricActions(content);
   }
 }
 
@@ -675,8 +690,67 @@ async function initializeIbgeLocations(root) {
   }
 }
 
-function metricCard(label, value, detail, icon) {
-  return `<article class="metric-card"><div class="metric-top"><span>${escapeHtml(label)}</span><span class="metric-icon">${icon}</span></div><strong>${escapeHtml(value)}</strong><p>${escapeHtml(detail)}</p></article>`;
+function metricCard(label, value, detail, icon, action = '', active = false) {
+  const iconMarkup = action
+    ? `<button type="button" class="metric-icon metric-icon-button" data-metric-action="${escapeHtml(action)}" aria-label="${escapeHtml(`Abrir ${label}`)}" title="${escapeHtml(`Abrir ${label}`)}" aria-pressed="${active}">${icon}</button>`
+    : `<span class="metric-icon">${icon}</span>`;
+  return `<article class="metric-card"><div class="metric-top"><span>${escapeHtml(label)}</span>${iconMarkup}</div><strong>${escapeHtml(value)}</strong><p>${escapeHtml(detail)}</p></article>`;
+}
+
+function bindMetricActions(root) {
+  root.querySelectorAll('[data-metric-action]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const action = button.dataset.metricAction || '';
+      if (action.startsWith('navigate:')) {
+        const page = action.slice('navigate:'.length);
+        renderApp(page);
+        return;
+      }
+      if (action.startsWith('consumption-month:')) {
+        const month = action.slice('consumption-month:'.length);
+        if (/^\d{4}-\d{2}$/.test(month) && month <= getCurrentMonthValue()) {
+          consumptionSelectedMonth = month;
+          try { window.sessionStorage.setItem(`consumoMes:${currentUser.id_usuario}`, month); } catch (_) {}
+        }
+        renderApp('consumo');
+        return;
+      }
+      if (action.startsWith('scroll:')) {
+        const targetId = action.slice('scroll:'.length);
+        const target = document.getElementById(targetId);
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        else pendingSectionScroll = targetId;
+        return;
+      }
+      if (action.startsWith('alert-level:')) {
+        const level = action.slice('alert-level:'.length);
+        alertLevelFilter = alertLevelFilter === level ? '' : level;
+        saveAlertFilters();
+        pendingSectionScroll = 'alert-list-panel';
+        renderApp('alertas');
+        return;
+      }
+      if (action.startsWith('alert-period:')) {
+        const month = action.slice('alert-period:'.length);
+        if (/^\d{4}-\d{2}$/.test(month)) {
+          alertFilterYear = month.slice(0, 4);
+          alertFilterMonth = month.slice(5, 7);
+          alertStatusFilter = 'all';
+          alertLevelFilter = '';
+          saveAlertFilters();
+        }
+        renderApp('alertas');
+        return;
+      }
+      if (action.startsWith('inspection-status:')) {
+        inspectionStatusFilter = action.slice('inspection-status:'.length);
+        showInspectionHistory = inspectionStatusFilter !== 'active';
+        pendingSectionScroll = 'inspection-list-panel';
+        renderApp('inspecoes');
+        return;
+      }
+    });
+  });
 }
 
 function formatCurrency(value) {
@@ -1066,10 +1140,10 @@ async function renderDashboard() {
       ${currentUser.perfil === 'Admin_Empresa' ? '<button class="button primary" id="simulate-dashboard">Abrir simulação</button>' : ''}
     </div>
     <div class="metrics-grid">
-      ${metricCard('Unidades acessíveis', s.unidades, 'Unidades da sua empresa', '⌂')}
-      ${metricCard('Hidrômetros', s.hidrometros, 'Equipamentos cadastrados', '◉')}
-      ${metricCard('Consumo no mês', formatConsumption(s.consumoMes), `Soma do consumo registrado em ${monthName(dashboardAlertMonth)}`, '↗')}
-      ${metricCard('Alertas no mês', s.avisosRegistrados, `Mês consultado: ${monthName(dashboardAlertMonth)}`, '!')}
+      ${metricCard('Unidades acessíveis', s.unidades, 'Unidades da sua empresa', '⌂', 'navigate:unidades')}
+      ${metricCard('Hidrômetros', s.hidrometros, 'Equipamentos cadastrados', '◉', 'navigate:hidrometros')}
+      ${metricCard('Consumo no mês', formatConsumption(s.consumoMes), `Soma do consumo registrado em ${monthName(dashboardAlertMonth)}`, '↗', `consumption-month:${dashboardAlertMonth}`)}
+      ${metricCard('Alertas no mês', s.avisosRegistrados, `Mês consultado: ${monthName(dashboardAlertMonth)}`, '!', `alert-period:${dashboardAlertMonth}`)}
     </div>
     ${!operator ? `<div class="dashboard-attention ${dashboardAttention.length ? 'has-attention' : ''}"><strong>${exceededGoals.length ? `Meta mensal ultrapassada em ${exceededGoals.length} unidade(s)` : (reachedGoals.length ? `Meta atingida em ${reachedGoals.length} unidade(s)` : (goalAttention.length ? `Alerta preventivo em ${goalAttention.length} unidade(s)` : 'Consumo dentro do acompanhamento preventivo'))}</strong><span>${dashboardAttention.length ? dashboardAttention.map((item) => `${escapeHtml(item.tipo)} — ${escapeHtml(item.nome_unidade)} (${formatNumber(Number(item.consumo_real) * goalDisplayFactor)} ${goalDisplayUnit} de ${formatNumber(Number(item.limite_consumo_m3) * goalDisplayFactor)} ${goalDisplayUnit})`).join(' · ') : `Nenhuma unidade atingiu seu percentual preventivo nem ultrapassou a meta em ${escapeHtml(monthName(dashboardAlertMonth))}.`}</span><button type="button" class="text-button" id="go-goals">Ver metas →</button></div>` : ''}
     <section class="panel content-panel peak-pattern-panel"><div class="panel-heading peak-pattern-heading"><div><h2>Alertas por horário</h2><p>Alertas agrupados pelo horário em que ocorreram no mês selecionado.</p></div><label class="peak-month-filter">Mês consultado<input type="month" id="dashboard-alert-month" value="${escapeHtml(dashboardAlertMonth)}" max="${escapeHtml(getCurrentMonthValue())}" required></label></div>
@@ -1419,6 +1493,7 @@ async function renderUsuarios() {
 }
 
 async function renderConsumo() {
+  if (canManageCases()) await syncSimulationState();
   if (consumptionRefreshTimer) { window.clearInterval(consumptionRefreshTimer); consumptionRefreshTimer = null; }
   const unitsData = await api('/api/unidades');
   const units = unitsData.unidades;
@@ -1455,7 +1530,7 @@ async function renderConsumo() {
   const totalSelected = chartData.reduce((sum, item) => sum + item.consumo, 0);
   setContent('Consumo de água', `
     <div class="page-intro consumption-intro"><div><h2>Consumo e comparação mensal</h2><p class="muted">Escolha as unidades e o mês para consultar o consumo, a meta e a evolução ao longo dos últimos seis meses.</p></div>
-      ${canSimulate ? `<div class="simulation-controls"><button id="simulate-consumption" class="button primary" ${currentUser.perfil === 'Gestor' && !consumptionSelectedUnitIds.length ? 'disabled' : ''}>${simulationActive ? 'Ⅱ Pausar simulação' : '▶ Iniciar simulação'}</button><button id="simulation-speed" class="button secondary" type="button">${simulationAccelerated ? '⚡ Leitura Acelerada' : 'Acelerar leituras ×5'}</button></div>` : ''}
+      ${canSimulate ? `<div class="simulation-controls"><button id="simulate-consumption" class="button primary" aria-pressed="${simulationActive}" ${currentUser.perfil === 'Gestor' && !consumptionSelectedUnitIds.length ? 'disabled' : ''}>${simulationActive ? 'Ⅱ Pausar simulação' : '▶ Iniciar simulação'}</button><button id="simulation-speed" class="button secondary" type="button">${simulationAccelerated ? '⚡ Leitura Acelerada' : 'Acelerar leituras ×5'}</button></div>` : ''}
     </div>
     <section class="panel form-panel compact-panel month-selector-panel consumption-month-panel">
       <div class="form-grid"><label>Mês para consulta<input type="month" id="consumption-month-filter" value="${escapeHtml(consumptionSelectedMonth)}" max="${escapeHtml(getCurrentMonthValue())}" required></label>
@@ -1518,13 +1593,15 @@ async function renderConsumo() {
   const simulate = document.getElementById('simulate-consumption');
   if (simulate) simulate.addEventListener('click', toggleContinuousSimulation);
   const speed = document.getElementById('simulation-speed');
-  if (speed) speed.addEventListener('click', () => {
-    simulationAccelerated = !simulationAccelerated;
-    speed.textContent = simulationAccelerated ? '⚡ Leitura Acelerada' : 'Acelerar leituras ×5';
-    if (simulationActive) {
-      window.clearInterval(simulationTimer);
-      simulationTimer = window.setInterval(runSimulationTick, simulationAccelerated ? 1600 : 8000);
-    }
+  if (speed) speed.addEventListener('click', async () => {
+    const nextSpeed = !simulationAccelerated;
+    try {
+      const payload = { ativo: simulationActive, acelerado: nextSpeed };
+      if (currentUser?.perfil === 'Gestor') payload.unidades = [...consumptionSelectedUnitIds];
+      const result = await api('/api/simulador/estado', { method: 'POST', body: JSON.stringify(payload) });
+      simulationAccelerated = Boolean(result.estado?.acelerado);
+      speed.textContent = simulationAccelerated ? '⚡ Leitura Acelerada' : 'Acelerar leituras ×5';
+    } catch (error) { showGlobalNotice(error.message, 'error'); }
   });
   bindGoalShortcuts(document);
   consumptionRefreshTimer = window.setInterval(async () => {
@@ -1650,7 +1727,7 @@ function saveAlertFilters() {
   if (!currentUser) return;
   try {
     window.sessionStorage.setItem(`aqualyse-alert-filters:${currentUser.id_usuario}`, JSON.stringify({
-      month: alertFilterMonth, year: alertFilterYear, status: alertStatusFilter
+      month: alertFilterMonth, year: alertFilterYear, status: alertStatusFilter, level: alertLevelFilter
     }));
   } catch (_) {}
 }
@@ -1662,10 +1739,12 @@ function restoreAlertFilters() {
     alertFilterMonth = /^\d{2}$/.test(saved.month) ? saved.month : '';
     alertFilterYear = /^\d{4}$/.test(saved.year) ? saved.year : '';
     alertStatusFilter = ['pending', 'history', 'all'].includes(saved.status) ? saved.status : 'pending';
+    alertLevelFilter = ['Baixo', 'Medio', 'Alto', 'Critico'].includes(saved.level) ? saved.level : '';
   } catch (_) {
     alertFilterMonth = '';
     alertFilterYear = '';
     alertStatusFilter = 'pending';
+    alertLevelFilter = '';
   }
 }
 
@@ -1980,40 +2059,68 @@ function primeAlertAudio() {
   } catch (_) {}
 }
 
-function toggleContinuousSimulation() {
+async function toggleContinuousSimulation() {
   if (!simulationActive) primeAlertAudio();
-  if (simulationActive) { window.clearInterval(simulationTimer); simulationTimer = null; simulationActive = false; renderConsumo(); return; }
-  simulationActive = true;
-  renderConsumo();
-  runSimulationTick = async () => {
-    if (simulationTickInFlight) return;
-    if (currentUser?.perfil === 'Gestor' && !consumptionSelectedUnitIds.length) {
-      showGlobalNotice('Selecione pelo menos uma unidade para simular.', 'error');
-      return;
-    }
-    simulationTickInFlight = true;
-    try {
-      const payload = { acelerado: simulationAccelerated };
-      if (currentUser?.perfil === 'Gestor') payload.unidades = [...consumptionSelectedUnitIds];
-      const result = await api('/api/simulador/executar', { method: 'POST', body: JSON.stringify(payload) });
-      if (result.alertasGerados) {
-        refreshAlertBadge();
+  if (currentUser?.perfil === 'Gestor' && !consumptionSelectedUnitIds.length) {
+    showGlobalNotice('Selecione pelo menos uma unidade para simular.', 'error');
+    return;
+  }
+  try {
+    const payload = { ativo: !simulationActive, acelerado: simulationAccelerated };
+    if (currentUser?.perfil === 'Gestor') payload.unidades = [...consumptionSelectedUnitIds];
+    const result = await api('/api/simulador/estado', { method: 'POST', body: JSON.stringify(payload) });
+    simulationActive = Boolean(result.estado?.ativo);
+    simulationAccelerated = Boolean(result.estado?.acelerado);
+    await renderConsumo();
+    showGlobalNotice(simulationActive ? 'Simulação ativada para a empresa. Os outros dispositivos serão atualizados automaticamente.' : 'Simulação pausada para a empresa.', 'success');
+  } catch (error) {
+    showGlobalNotice(error.message, 'error');
+  }
+}
+
+async function syncSimulationState() {
+  if (!currentUser || !canManageCases() || simulationStatusInFlight) return;
+  simulationStatusInFlight = true;
+  try {
+    const data = await api('/api/simulador/estado');
+    const previousActive = simulationActive;
+    const previousAccelerated = simulationAccelerated;
+    simulationActive = Boolean(data.estado?.ativo);
+    simulationAccelerated = Boolean(data.estado?.acelerado);
+    const startButton = document.getElementById('simulate-consumption');
+    if (startButton) startButton.textContent = simulationActive ? 'Ⅱ Pausar simulação' : '▶ Iniciar simulação';
+    const speedButton = document.getElementById('simulation-speed');
+    if (speedButton) speedButton.textContent = simulationAccelerated ? '⚡ Leitura Acelerada' : 'Acelerar leituras ×5';
+    const eventTime = String(data.estado?.ultima_execucao || '');
+    if (eventTime && eventTime !== lastSimulationEvent) {
+      lastSimulationEvent = eventTime;
+      const result = data.estado?.ultimo_resultado || {};
+      if (Number(result.alertasGerados) > 0 && result.mensagem) {
         showGlobalNotice(result.mensagem, 'alert');
-        const newAlert = (result.novosAlertas || [])[0];
-        if (newAlert) {
-          if (alertSoundEnabled) playAlertTone();
-          showGlobalNotice('E-mail demonstrativo enviado sobre o alerta.', 'alert');
-        }
+        if (alertSoundEnabled) playAlertTone();
+        refreshAlertBadge();
       }
-      if (currentPage === 'consumo' && consumptionSelectedUnitIds.length) await refreshConsumptionComparison();
-    } catch (error) {
-      showGlobalNotice(error.message, 'error');
-    } finally {
-      simulationTickInFlight = false;
     }
-  };
-  runSimulationTick();
-  simulationTimer = window.setInterval(runSimulationTick, simulationAccelerated ? 1600 : 8000);
+    if (currentPage === 'consumo' && previousActive !== simulationActive) {
+      const button = document.getElementById('simulate-consumption');
+      if (button) button.setAttribute('aria-pressed', String(simulationActive));
+    }
+    if (previousAccelerated !== simulationAccelerated && currentPage === 'consumo') {
+      const button = document.getElementById('simulation-speed');
+      if (button) button.textContent = simulationAccelerated ? '⚡ Leitura Acelerada' : 'Acelerar leituras ×5';
+    }
+  } catch (_) {
+    // A falha temporária de consulta não altera o estado exibido nem interrompe a tela.
+  } finally {
+    simulationStatusInFlight = false;
+  }
+}
+
+function startSimulationStatusSync() {
+  if (!currentUser || !canManageCases()) return;
+  if (simulationStatusTimer) return;
+  syncSimulationState();
+  simulationStatusTimer = window.setInterval(syncSimulationState, 5000);
 }
 
 function getCurrentMonthValue() {
@@ -2041,7 +2148,28 @@ async function renderHistoricoConsumo() {
       ? `A conta será associada à unidade ${selectedUnit.nome_unidade}. O histórico é mensal da conta e não corresponde a uma leitura individual${meters.length ? `; hidrômetros ativos na unidade: ${meterNames}` : '; não há hidrômetros ativos cadastrados nesta unidade'}.`
       : 'Escolha uma unidade para ver a qual estabelecimento o registro será associado.';
   };
-  const historyRows = history.map((r) => `<tr><td>${escapeHtml(monthName(String(r.periodo_referencia).slice(0,7)))}</td><td>${escapeHtml(r.nome_unidade)}</td><td><strong>${formatConsumption(r.consumo_faturado_m3)}</strong></td><td>${formatConsumption(r.leitura_anterior_m3)} → ${formatConsumption(r.leitura_atual_m3)}</td><td>${formatCurrency(r.valor_conta)}</td></tr>`);
+  const orderedHistory = [...history].sort((a, b) => Number(a.id_unidade) - Number(b.id_unidade) || String(a.periodo_referencia).localeCompare(String(b.periodo_referencia)));
+  const previousBillByUnit = new Map();
+  const billDeltaByRow = new Map();
+  orderedHistory.forEach((row) => {
+    const unitId = Number(row.id_unidade);
+    const previous = previousBillByUnit.get(unitId);
+    if (previous) {
+      const difference = Number(row.valor_conta) - Number(previous.valor_conta);
+      const percent = Number(previous.valor_conta) > 0 ? (difference / Number(previous.valor_conta)) * 100 : null;
+      billDeltaByRow.set(row, { difference, percent });
+    }
+    previousBillByUnit.set(unitId, row);
+  });
+  const historyRows = history.map((r) => {
+    const delta = billDeltaByRow.get(r);
+    const billDifference = !delta
+      ? '<span class="muted">—</span>'
+      : (Math.abs(delta.difference) < 0.005
+        ? '<span class="history-bill-delta">Sem alteração</span>'
+        : `<span class="history-bill-delta ${delta.difference < 0 ? 'is-down' : 'is-up'}">${delta.difference < 0 ? 'Redução' : 'Aumento'} de ${formatCurrency(Math.abs(delta.difference))}${delta.percent === null ? '' : ` (${Math.abs(delta.percent).toLocaleString('pt-BR', { maximumFractionDigits: 1 })}%)`}</span>`);
+    return `<tr><td>${escapeHtml(monthName(String(r.periodo_referencia).slice(0,7)))}</td><td>${escapeHtml(r.nome_unidade)}</td><td><strong>${formatConsumption(r.consumo_faturado_m3)}</strong></td><td>${formatConsumption(r.leitura_anterior_m3)} → ${formatConsumption(r.leitura_atual_m3)}</td><td>${formatCurrency(r.valor_conta)}</td><td>${billDifference}</td></tr>`;
+  });
   const summary = unidades.map((unit) => {
     const list = history.filter((r) => Number(r.id_unidade) === Number(unit.id_unidade)).sort((a,b) => String(a.periodo_referencia).localeCompare(String(b.periodo_referencia)));
     if (!list.length) return '';
@@ -2064,7 +2192,7 @@ async function renderHistoricoConsumo() {
     </section>
     <div class="unit-switch" role="group" aria-label="Unidade de apresentação do histórico"><span>Exibir em</span><button type="button" data-history-unit="m3" aria-pressed="${consumptionUnit === 'm3'}" class="${consumptionUnit === 'm3' ? 'active' : ''}">m³</button><button type="button" data-history-unit="L" aria-pressed="${consumptionUnit === 'L'}" class="${consumptionUnit === 'L' ? 'active' : ''}">Litros (L)</button><small>Os registros e cálculos permanecem em m³.</small></div>
     <div class="history-analysis-grid">${summary || '<section class="panel empty-state"><h3>Histórico indisponível</h3><p>Cadastre uma unidade ou adicione uma conta para iniciar as análises.</p></section>'}</div>
-    <section class="panel content-panel"><div class="panel-heading"><div><h2>Contas cadastradas</h2></div></div>${tableMarkup(['Mês', 'Unidade', 'Consumo faturado', 'Leituras anterior e atual', 'Valor'], historyRows, 'Nenhuma conta no histórico ainda.', 'billing-history-table table-centered')}</section>`);
+    <section class="panel content-panel"><div class="panel-heading"><div><h2>Contas cadastradas</h2></div></div>${tableMarkup(['Mês', 'Unidade', 'Consumo faturado', 'Leituras anterior e atual', 'Valor da conta', 'Diferença para o mês anterior'], historyRows, 'Nenhuma conta no histórico ainda.', 'billing-history-table table-centered')}<p class="field-help">A diferença compara o valor da conta com o mês anterior da mesma unidade. A primeira conta de cada unidade aparece sem comparação.</p></section>`);
   const form = document.getElementById('history-form');
   const historyUnit = document.getElementById('history-unit');
   const historyMeterContext = document.getElementById('history-meter-context');
@@ -2147,10 +2275,10 @@ async function renderMetas(selectedMonth = getCurrentMonthValue()) {
     </section>
     <div class="unit-switch" role="group" aria-label="Unidade de apresentação das metas"><span>Exibir em</span><button type="button" data-goal-unit="m3" aria-pressed="${consumptionUnit === 'm3'}" class="${consumptionUnit === 'm3' ? 'active' : ''}">m³</button><button type="button" data-goal-unit="L" aria-pressed="${consumptionUnit === 'L'}" class="${consumptionUnit === 'L' ? 'active' : ''}">Litros (L)</button><small>Os limites permanecem salvos em m³.</small></div>
     <div class="metrics-grid">
-      ${metricCard('Metas vigentes', metasAtivas.length, 'Metas ativas neste mês', '◎')}
-      ${metricCard('Limite definido', `${formatNumber(totalMeta * displayFactor)} ${displayUnit}`, 'Soma das metas válidas no mês selecionado', '⌁')}
-      ${metricCard('Consumo acumulado', `${formatNumber(totalConsumo * displayFactor)} ${displayUnit}`, 'Consumo acumulado no mês selecionado', '↗')}
-      ${metricCard('Metas atingidas ou ultrapassadas', excedidas.length + atingidas.length, 'Consumo igual ou acima do limite mensal', '!')}
+      ${metricCard('Metas vigentes', metasAtivas.length, 'Metas ativas neste mês', '◎', 'scroll:goals-table-panel')}
+      ${metricCard('Limite definido', `${formatNumber(totalMeta * displayFactor)} ${displayUnit}`, 'Soma das metas válidas no mês selecionado', '⌁', 'scroll:goals-table-panel')}
+      ${metricCard('Consumo acumulado', `${formatNumber(totalConsumo * displayFactor)} ${displayUnit}`, 'Consumo acumulado no mês selecionado', '↗', `consumption-month:${selectedMonth}`)}
+      ${metricCard('Metas atingidas ou ultrapassadas', excedidas.length + atingidas.length, 'Consumo igual ou acima do limite mensal', '!', 'scroll:goals-table-panel')}
     </div>
     ${excedidas.length ? `<div class="notice error-notice goal-warning"><strong>Atenção: há ${excedidas.length} meta(s) ultrapassada(s) neste mês.</strong> Confira a aba Alertas para consultar os eventos e registre o acompanhamento em Inspeções.</div>` : ''}
     ${manager ? `<section class="panel form-panel compact-panel"><div class="panel-heading"><div><h2>Definir meta mensal</h2><p>A meta se aplica ao consumo somado dos hidrômetros no mês. A sugestão aplica a redução escolhida à média histórica das contas cadastradas; confira a média e a quantidade de contas, aplique a sugestão e salve para registrar a meta.</p></div></div>
@@ -2168,7 +2296,7 @@ async function renderMetas(selectedMonth = getCurrentMonthValue()) {
       </form>` : '<div class="notice">Você ainda não tem unidades associadas.</div>'}
     </section>` : ''}
     ${manager ? `<section class="panel content-panel"><div class="panel-heading"><div><h2>Preferências de alertas por unidade</h2><p>O alerta preventivo da meta e o aumento sobre o padrão do hidrômetro são controles independentes.</p></div></div><div class="unit-config-grid">${configData.configuracoes.map((c) => `<form class="unit-config-card" data-unit-config="${Number(c.id_unidade)}"><h3>${escapeHtml(c.nome_unidade)}</h3><label>Alerta preventivo ao atingir a meta (%)<input name="percentual_alerta_preventivo" type="number" min="1" max="99" step="1" value="${Number(c.percentual_alerta_preventivo)}" required></label><label>Aumento permitido sobre o consumo habitual (%)<input name="percentual_aumento_habitual" type="number" min="0" max="500" step="1" value="${Number(c.percentual_aumento_habitual ?? 20)}" required></label><span class="field-help">Defina quanto o consumo pode aumentar em relação ao padrão habitual antes que a plataforma gere um Alerta.</span><button class="button secondary" type="submit">Salvar preferências</button></form>`).join('')}</div></section>` : ''}
-    <section class="panel content-panel"><div class="panel-heading"><div><h2>Metas de ${escapeHtml(monthName(selectedMonth))}</h2><p>O consumo real é calculado a partir das leituras registradas no banco de dados.</p></div></div>
+    <section class="panel content-panel" id="goals-table-panel"><div class="panel-heading"><div><h2>Metas de ${escapeHtml(monthName(selectedMonth))}</h2><p>O consumo real é calculado a partir das leituras registradas no banco de dados.</p></div></div>
       ${tableMarkup(['Unidade', 'Limite mensal', 'Consumo acumulado', 'Situação', 'Status', ...(manager ? ['Ações'] : [])], rows, 'Nenhuma meta foi definida para este mês. Um Gestor ou Administrador pode cadastrar uma meta acima.', 'goals-table table-centered')}
     </section>
     <div class="info-strip"><span class="info-symbol">!</span><div><strong>Como os alertas funcionam</strong><p>O alerta preventivo usa o percentual configurado para cada unidade. Ao atingir 100%, o sistema gera um alerta de meta excedida. Picos são analisados separadamente comparando as leituras recentes, sem depender da meta.</p></div></div>`);
@@ -2246,11 +2374,12 @@ async function renderAlertas() {
     return matchesDate && matchesStatus;
   });
   const normalizarNivel = (nivel) => String(nivel || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const alertasExibidos = alertLevelFilter ? alertas.filter((row) => normalizarNivel(row.nivel) === normalizarNivel(alertLevelFilter)) : alertas;
   const criticos = alertas.filter((row) => normalizarNivel(row.nivel) === 'critico').length;
   const altos = alertas.filter((row) => normalizarNivel(row.nivel) === 'alto').length;
   const medios = alertas.filter((row) => normalizarNivel(row.nivel) === 'medio').length;
   const baixos = alertas.filter((row) => normalizarNivel(row.nivel) === 'baixo').length;
-  const rows = alertas.map((row) => {
+  const rows = alertasExibidos.map((row) => {
     const shortDescription = String(row.descricao || '').split(/[.!?](?:\s|$)/)[0];
     return `<article class="alert-list-card">
       <button type="button" class="alert-summary-trigger" data-alert-details="${Number(row.id_alerta)}" aria-label="Abrir detalhes: ${escapeHtml(row.tipo_alerta)} - ${escapeHtml(row.nome_unidade)}">
@@ -2286,17 +2415,18 @@ async function renderAlertas() {
         <label>Situação<select id="alerts-status-filter">${statusOptions}</select></label>
         <button type="button" class="button secondary alert-filter-clear" id="clear-alert-filters">Limpar filtros</button>
       </div>
-      <p class="field-help">Exibindo ${alertas.length} de ${todosAlertas.length} alerta(s).${alertFilterMonth && alertFilterYear ? ` Período: ${escapeHtml(monthName(`${alertFilterYear}-${alertFilterMonth}`))}.` : ''}</p>
+      <p class="field-help">Exibindo ${alertasExibidos.length} de ${todosAlertas.length} alerta(s).${alertFilterMonth && alertFilterYear ? ` Período: ${escapeHtml(monthName(`${alertFilterYear}-${alertFilterMonth}`))}.` : ''}</p>
     </section>
     <div class="metrics-grid alerts-metrics-grid">
-      ${metricCard(alertStatusFilter === 'history' ? 'Alertas no histórico' : (alertStatusFilter === 'all' ? 'Alertas no período' : 'Alertas em andamento'), alertas.length, alertStatusFilter === 'history' ? 'Inspeção concluída e problema resolvido ou não encontrado' : (alertStatusFilter === 'all' ? 'Eventos de todos os status' : 'Aguardam investigação ou resolução'), '!')}
-      ${metricCard('Nível alto', altos, 'Alertas de alta prioridade', '?')}
-      ${metricCard('Nível crítico', criticos, 'Alertas de maior prioridade', '?')}
-      ${metricCard('Nível médio', medios, 'Alertas de prioridade intermediária', '?')}
-      ${metricCard('Nível baixo', baixos, 'Alertas de menor prioridade', '·')}
+      ${metricCard(alertStatusFilter === 'history' ? 'Alertas no histórico' : (alertStatusFilter === 'all' ? 'Alertas no período' : 'Alertas em andamento'), alertas.length, alertStatusFilter === 'history' ? 'Inspeção concluída e problema resolvido ou não encontrado' : (alertStatusFilter === 'all' ? 'Eventos de todos os status' : 'Aguardam investigação ou resolução'), '!', 'scroll:alert-list-panel')}
+      ${metricCard('Nível baixo', baixos, 'Alertas de menor prioridade', '·', 'alert-level:Baixo', alertLevelFilter === 'Baixo')}
+      ${metricCard('Nível médio', medios, 'Alertas de prioridade intermediária', '?', 'alert-level:Medio', alertLevelFilter === 'Medio')}
+      ${metricCard('Nível alto', altos, 'Alertas de alta prioridade', '?', 'alert-level:Alto', alertLevelFilter === 'Alto')}
+      ${metricCard('Nível crítico', criticos, 'Alertas de maior prioridade', '?', 'alert-level:Critico', alertLevelFilter === 'Critico')}
     </div>
-    <section class="panel content-panel"><div class="panel-heading"><div><h2>${escapeHtml(statusTitle)}</h2><p>O alerta passa ao histórico depois da inspeção concluída e quando não há problema pendente de resolução.</p></div></div>
-      ${rows.length ? `<div class="alert-list">${rows.join('')}</div>` : `<div class="empty-state">${alertas.length === 0 ? 'Não há alertas para os filtros selecionados.' : (alertStatusFilter === 'history' ? 'Ainda não há alertas com inspeções encerradas.' : 'Não há alertas em andamento nas unidades acessíveis.')}</div>`}
+    ${alertLevelFilter ? `<p class="field-help active-filter-note">Filtro por nível: <strong>${escapeHtml(alertLevelFilter === 'Medio' ? 'Médio' : alertLevelFilter === 'Critico' ? 'Crítico' : alertLevelFilter)}</strong>. Clique novamente no indicador para mostrar todos os níveis.</p>` : ''}
+    <section class="panel content-panel" id="alert-list-panel"><div class="panel-heading"><div><h2>${escapeHtml(alertLevelFilter ? `Alertas de nível ${alertLevelFilter === 'Medio' ? 'médio' : alertLevelFilter === 'Critico' ? 'crítico' : alertLevelFilter.toLowerCase()}` : statusTitle)}</h2><p>O alerta passa ao histórico depois da inspeção concluída e quando não há problema pendente de resolução.</p></div></div>
+      ${rows.length ? `<div class="alert-list">${rows.join('')}</div>` : `<div class="empty-state">${alertLevelFilter ? 'Não há alertas deste nível nos filtros selecionados.' : (alertas.length === 0 ? 'Não há alertas para os filtros selecionados.' : (alertStatusFilter === 'history' ? 'Ainda não há alertas com inspeções encerradas.' : 'Não há alertas em andamento nas unidades acessíveis.'))}</div>`}
     </section>`);
   const monthFilter = document.getElementById('alerts-month-filter');
   const yearFilter = document.getElementById('alerts-year-filter');
@@ -2313,6 +2443,7 @@ async function renderAlertas() {
     alertFilterMonth = '';
     alertFilterYear = '';
     alertStatusFilter = 'pending';
+    alertLevelFilter = '';
     saveAlertFilters();
     renderApp('alertas');
   });
@@ -2377,9 +2508,11 @@ async function renderInspecoes() {
   const podeRegistrarInspecao = canManageCases();
   const alertasParaInspecao = todosAlertas;
   const todasInspecoes = inspectionData.inspecoes;
-  const inspecoes = showInspectionHistory
-    ? todasInspecoes
-    : todasInspecoes.filter((item) => !['Concluida', 'Cancelada'].includes(item.status));
+  const inspecoes = inspectionStatusFilter === 'Concluida'
+    ? todasInspecoes.filter((item) => item.status === 'Concluida')
+    : (inspectionStatusFilter === 'Cancelada'
+      ? todasInspecoes.filter((item) => item.status === 'Cancelada')
+      : (inspectionStatusFilter === 'all' ? todasInspecoes : todasInspecoes.filter((item) => !['Concluida', 'Cancelada'].includes(item.status))));
   const rows = inspecoes.map((item) => `<tr>
     <td><strong>#${Number(item.id_inspecao)}</strong></td>
     <td>#${Number(item.id_alerta)} — ${escapeHtml(item.tipo_alerta)}</td>
@@ -2401,10 +2534,10 @@ async function renderInspecoes() {
     </div>
     ${supportGuidance()}
     <div class="metrics-grid">
-      ${metricCard('Alertas disponíveis', alertasParaInspecao.length, 'Eventos que podem receber uma inspeção', '◷')}
-      ${metricCard('Inspeções exibidas', inspecoes.length, showInspectionHistory ? 'Inclui o histórico completo' : 'Inspeções em andamento', '⌕')}
-      ${metricCard('Concluídas', todasInspecoes.filter((item) => item.status === 'Concluida').length, 'Registros de inspeção finalizados', '✓')}
-      ${metricCard('Canceladas', todasInspecoes.filter((item) => item.status === 'Cancelada').length, 'Registros cancelados', '—')}
+      ${metricCard('Alertas disponíveis', alertasParaInspecao.length, 'Eventos que podem receber uma inspeção', '◷', 'navigate:alertas')}
+      ${metricCard('Inspeções exibidas', inspecoes.length, 'Registros conforme o filtro selecionado', '⌕', 'scroll:inspection-list-panel')}
+      ${metricCard('Concluídas', todasInspecoes.filter((item) => item.status === 'Concluida').length, 'Registros de inspeção finalizados', '✓', 'inspection-status:Concluida', inspectionStatusFilter === 'Concluida')}
+      ${metricCard('Canceladas', todasInspecoes.filter((item) => item.status === 'Cancelada').length, 'Registros cancelados', '—', 'inspection-status:Cancelada', inspectionStatusFilter === 'Cancelada')}
     </div>
       ${podeRegistrarInspecao ? `<section class="panel form-panel compact-panel"><div class="panel-heading"><div><h2>Registrar inspeção</h2><p>Selecione o alerta e informe o operador responsável pelo atendimento.</p></div></div>
       ${alertasParaInspecao.length ? `<form id="inspection-form" class="form-stack">
@@ -2416,13 +2549,15 @@ async function renderInspecoes() {
         <div class="form-actions"><button class="button primary" type="submit">Salvar inspeção</button></div>
       </form>` : `<div class="notice">Não há alertas registrados para as unidades acessíveis.</div>`}
     </section>` : ''}
-    <section class="panel content-panel"><div class="panel-heading"><div><h2>${showInspectionHistory ? 'Histórico de inspeções' : 'Inspeções em andamento'}</h2><p>${inspecoes.length} registro(s) de inspeção disponível(is).</p></div></div>
-      ${tableMarkup(['Código', 'Alerta', 'Unidade', 'Operador', 'Data', 'Atividade registrada', 'Resultado', 'Problema?', 'Status', 'Ações'], rows, showInspectionHistory ? 'Nenhuma inspeção foi registrada ainda.' : 'Nenhuma inspeção em andamento. Ative a visualização do histórico para ver as concluídas.', 'table-centered')}
+    <section class="panel content-panel" id="inspection-list-panel"><div class="panel-heading"><div><h2>${inspectionStatusFilter === 'Concluida' ? 'Inspeções concluídas' : (inspectionStatusFilter === 'Cancelada' ? 'Inspeções canceladas' : (inspectionStatusFilter === 'all' ? 'Histórico de inspeções' : 'Inspeções em andamento'))}</h2><p>${inspecoes.length} registro(s) de inspeção disponível(is).</p></div></div>
+      ${tableMarkup(['Código', 'Alerta', 'Unidade', 'Operador', 'Data', 'Atividade registrada', 'Resultado', 'Problema?', 'Status', 'Ações'], rows, inspectionStatusFilter === 'Concluida' ? 'Nenhuma inspeção concluída.' : (inspectionStatusFilter === 'Cancelada' ? 'Nenhuma inspeção cancelada.' : (inspectionStatusFilter === 'all' ? 'Nenhuma inspeção foi registrada ainda.' : 'Nenhuma inspeção em andamento. Ative a visualização do histórico para ver as concluídas.')), 'table-centered')}
     </section>`);
 
   const historyToggle = document.getElementById('show-inspection-history');
+  if (historyToggle) historyToggle.checked = inspectionStatusFilter !== 'active';
   if (historyToggle) historyToggle.addEventListener('change', () => {
     showInspectionHistory = historyToggle.checked;
+    inspectionStatusFilter = historyToggle.checked ? 'all' : 'active';
     renderApp('inspecoes');
   });
 

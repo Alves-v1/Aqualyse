@@ -10,6 +10,7 @@ const pool = mysql.createPool({
   password: process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME || 'gestao_agua',
   ssl: usarSSL ? { minVersion: 'TLSv1.2' } : undefined,
+  allowPublicKeyRetrieval: !usarSSL && ['localhost', '127.0.0.1'].includes((process.env.DB_HOST || 'localhost').toLowerCase()),
   connectTimeout: 8000,
   waitForConnections: true,
   connectionLimit: 10,

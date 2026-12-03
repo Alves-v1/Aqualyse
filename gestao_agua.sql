@@ -194,6 +194,20 @@ constraint chk_config_percentual check (percentual_alerta_preventivo > 0 and per
 constraint chk_config_aumento check (percentual_aumento_habitual >= 0 and percentual_aumento_habitual <= 500)
 );
 
+create table estado_simulador(
+id_empresa int primary key,
+ativo boolean not null default false,
+acelerado boolean not null default false,
+unidades_json text,
+ultimo_sinal datetime,
+proxima_execucao datetime,
+ultima_execucao datetime,
+ultima_mensagem varchar(255),
+ultimo_resultado text,
+atualizado_em datetime not null default current_timestamp on update current_timestamp,
+index idx_estado_simulador_fila (ativo, proxima_execucao, ultimo_sinal)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 create table fornecimento_unidade(
 id_fornecimento int primary key auto_increment,
 id_unidade int not null,

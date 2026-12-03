@@ -26,6 +26,9 @@ const sessionStore = new MySQLStore({
   }
 }, pool);
 const ADMIN = 'Admin_Empresa';
+const empresasComSimulacaoEmExecucao = new Set();
+let simuladorWorkerTimer = null;
+let simuladorWorkerOcupado = false;
 const PERFIS = ['Admin_Empresa', 'Gestor', 'Operador'];
 const ADDRESS_FIELDS = ['logradouro', 'numero', 'complemento', 'bairro', 'cidade', 'uf', 'cep'];
 
@@ -218,6 +221,98 @@ function unitScope(req, alias = 'un') {
     params.push(req.session.user.id_usuario);
   }
   return { sql, params };
+}
+
+async function ensureSimulatorStateTable() {
+  await pool.execute(`CREATE TABLE IF NOT EXISTS estado_simulador (
+    id_empresa INT NOT NULL PRIMARY KEY,
+    ativo TINYINT(1) NOT NULL DEFAULT 0,
+    acelerado TINYINT(1) NOT NULL DEFAULT 0,
+    unidades_json TEXT NULL,
+    ultimo_sinal DATETIME NULL,
+    proxima_execucao DATETIME NULL,
+    ultima_execucao DATETIME NULL,
+    ultima_mensagem VARCHAR(255) NULL,
+    ultimo_resultado TEXT NULL,
+    atualizado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    KEY idx_estado_simulador_fila (ativo, proxima_execucao, ultimo_sinal)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+}
+
+async function processarFilaSimulador() {
+  if (simuladorWorkerOcupado) return;
+  simuladorWorkerOcupado = true;
+  try {
+    await pool.execute(`UPDATE estado_simulador
+      SET ativo = 0, proxima_execucao = NULL
+      WHERE ativo = 1 AND (ultimo_sinal IS NULL OR ultimo_sinal < DATE_SUB(NOW(), INTERVAL 180 SECOND))`);
+
+    const [states] = await pool.execute(`SELECT id_empresa, acelerado, unidades_json
+      FROM estado_simulador
+      WHERE ativo = 1
+        AND ultimo_sinal >= DATE_SUB(NOW(), INTERVAL 180 SECOND)
+        AND (proxima_execucao IS NULL OR proxima_execucao <= NOW())
+      ORDER BY proxima_execucao ASC LIMIT 20`);
+
+    for (const state of states) {
+      const companyId = Number(state.id_empresa);
+      if (!Number.isInteger(companyId) || empresasComSimulacaoEmExecucao.has(companyId)) continue;
+      empresasComSimulacaoEmExecucao.add(companyId);
+      try {
+        const acelerado = Number(state.acelerado) === 1;
+        const proximaExecucao = new Date(Date.now() + (acelerado ? 1600 : 8000));
+        const [lock] = await pool.execute(`UPDATE estado_simulador
+          SET proxima_execucao = ?
+          WHERE id_empresa = ? AND ativo = 1
+            AND (proxima_execucao IS NULL OR proxima_execucao <= NOW())
+            AND ultimo_sinal >= DATE_SUB(NOW(), INTERVAL 180 SECOND)`,
+        [proximaExecucao, companyId]);
+        if (!lock.affectedRows) continue;
+
+        let unitIds = null;
+        try {
+          const parsedUnits = JSON.parse(String(state.unidades_json || 'null'));
+          if (Array.isArray(parsedUnits)) unitIds = [...new Set(parsedUnits.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+        } catch (_) { unitIds = null; }
+        if (Array.isArray(unitIds) && !unitIds.length) unitIds = null;
+
+        const rows = await simularConsumo(companyId, { acelerado, unitIds });
+        const alertasPico = rows.filter((row) => row.id_alerta).length;
+        let alertasMeta = 0;
+        if (unitIds) {
+          for (const unitId of unitIds) alertasMeta += await verificarMetasExcedidas(companyId, unitId);
+        } else {
+          alertasMeta = await verificarMetasExcedidas(companyId);
+        }
+        const alertasGerados = alertasPico + alertasMeta;
+        const partesMensagem = [];
+        if (alertasMeta) partesMensagem.push(`${alertasMeta} alerta(s) preventivo(s) ou de meta excedida`);
+        if (alertasPico) partesMensagem.push(`${alertasPico} alerta(s) de pico de consumo — risco alto`);
+        const mensagem = partesMensagem.length
+          ? `${partesMensagem.join('. ')}.`
+          : (rows.length ? `${rows.length} nova(s) leitura(s) registrada(s).` : 'Nenhum hidrômetro ativo foi encontrado nas unidades selecionadas.');
+        const resultado = JSON.stringify({ mensagem, quantidade: rows.length, alertasGerados, alertasMeta });
+        await pool.execute(`UPDATE estado_simulador
+          SET ultima_execucao = NOW(), ultima_mensagem = ?, ultimo_resultado = ?
+          WHERE id_empresa = ?`,
+        [mensagem.slice(0, 255), resultado, companyId]);
+      } catch (error) {
+        console.error(`[Simulador ${companyId}]`, error.message);
+      } finally {
+        empresasComSimulacaoEmExecucao.delete(companyId);
+      }
+    }
+  } catch (error) {
+    console.error('[Simulador] Não foi possível processar a fila:', error.message);
+  } finally {
+    simuladorWorkerOcupado = false;
+  }
+}
+
+function iniciarWorkerSimulador() {
+  if (simuladorWorkerTimer) return;
+  simuladorWorkerTimer = setInterval(() => { processarFilaSimulador(); }, 1000);
+  if (typeof simuladorWorkerTimer.unref === 'function') simuladorWorkerTimer.unref();
 }
 
 function validarEmpresa(body) {
@@ -1592,6 +1687,69 @@ app.delete('/api/alertas/:id', requireCaseManager, async (req, res, next) => {
   }
 });
 
+app.get('/api/simulador/estado', requireCaseManager, async (req, res, next) => {
+  try {
+    const companyId = Number(req.session.user.id_empresa);
+    await pool.execute("INSERT IGNORE INTO estado_simulador (id_empresa, unidades_json) VALUES (?, 'null')", [companyId]);
+    await pool.execute('UPDATE estado_simulador SET ultimo_sinal = NOW() WHERE id_empresa = ? AND ativo = 1', [companyId]);
+    const [rows] = await pool.execute(`SELECT ativo, acelerado, unidades_json, ultima_execucao,
+      ultimo_resultado,
+      CASE WHEN ativo = 1 AND (ultimo_sinal IS NULL OR ultimo_sinal < DATE_SUB(NOW(), INTERVAL 180 SECOND)) THEN 0 ELSE ativo END AS ativo_atual
+      FROM estado_simulador WHERE id_empresa = ? LIMIT 1`, [companyId]);
+    const row = rows[0] || {};
+    let unidades = null;
+    let ultimoResultado = {};
+    try {
+      const parsed = JSON.parse(String(row.unidades_json || 'null'));
+      unidades = Array.isArray(parsed) ? parsed : null;
+    } catch (_) { unidades = null; }
+    try { ultimoResultado = JSON.parse(String(row.ultimo_resultado || '{}')); } catch (_) { ultimoResultado = {}; }
+    res.json({ estado: {
+      ativo: Number(row.ativo_atual || 0) === 1,
+      acelerado: Number(row.acelerado || 0) === 1,
+      unidades,
+      ultima_execucao: row.ultima_execucao || null,
+      ultimo_resultado: ultimoResultado
+    } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/simulador/estado', requireCaseManager, async (req, res, next) => {
+  try {
+    const ativo = req.body.ativo === true;
+    const acelerado = req.body.acelerado === true;
+    const companyId = Number(req.session.user.id_empresa);
+    let unitIds = null;
+
+    if (req.session.user.perfil === 'Gestor') {
+      unitIds = [...new Set((Array.isArray(req.body.unidades) ? req.body.unidades : []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+      if (ativo && !unitIds.length) return res.status(400).json({ erro: 'Selecione pelo menos uma unidade para simular.' });
+      if (unitIds.length) {
+        const placeholders = unitIds.map(() => '?').join(',');
+        const scope = unitScope(req, 'un');
+        const [accessible] = await pool.execute(
+          `SELECT un.id_unidade FROM unidade un WHERE un.id_unidade IN (${placeholders}) AND ${scope.sql}`,
+          [...unitIds, ...scope.params]
+        );
+        if (accessible.length !== unitIds.length) return res.status(403).json({ erro: 'A simulação só pode ser executada nas unidades associadas ao seu usuário.' });
+      }
+    }
+
+    const unidadesJson = JSON.stringify(unitIds);
+    await pool.execute(`INSERT INTO estado_simulador
+      (id_empresa, ativo, acelerado, unidades_json, ultimo_sinal, proxima_execucao)
+      VALUES (?, ?, ?, ?, IF(? = 1, NOW(), NULL), IF(? = 1, NOW(), NULL))
+      ON DUPLICATE KEY UPDATE
+        ativo = VALUES(ativo), acelerado = VALUES(acelerado), unidades_json = VALUES(unidades_json),
+        ultimo_sinal = IF(VALUES(ativo) = 1, NOW(), NULL),
+        proxima_execucao = IF(VALUES(ativo) = 1, NOW(), NULL),
+        atualizado_em = NOW()`,
+    [companyId, ativo ? 1 : 0, acelerado ? 1 : 0, unidadesJson, ativo ? 1 : 0, ativo ? 1 : 0]);
+
+    res.json({ mensagem: ativo ? 'Simulação ativada para a empresa.' : 'Simulação pausada para a empresa.', estado: { ativo, acelerado, unidades: unitIds } });
+  } catch (error) { next(error); }
+});
+
 app.post('/api/simulador/executar', requireCaseManager, async (req, res, next) => {
   try {
     let unitIds = null;
@@ -1699,14 +1857,17 @@ async function start() {
   try {
     await sessionStore.onReady();
     console.log('Armazenamento persistente de sessões preparado no banco de dados.');
+    await ensureSimulatorStateTable();
+    console.log('Estado compartilhado do simulador preparado no banco de dados.');
   } catch (error) {
-    console.error('[Sessões] Não foi possível preparar a tabela de sessões no banco de dados.');
+    console.error('[Inicialização] Não foi possível preparar as tabelas de sessão e do simulador no banco de dados.');
     console.error(error.message);
     await pool.end().catch(() => {});
     process.exitCode = 1;
     return;
   }
 
+  iniciarWorkerSimulador();
   const server = app.listen(PORT, () => {
     console.log('Aqualyse disponível na porta ' + PORT);
     verifyDatabaseConnection();

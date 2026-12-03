@@ -1,0 +1,41 @@
+AQUALYSE — PACOTE DE ALTERAÇÕES
+
+Base utilizada: versão mais recente enviada (Aqualyse(7).zip).
+Este pacote preserva a estrutura original do projeto. Não inclui .env, node_modules ou .git.
+
+ALTERAÇÕES NO FRONTEND
+- Barra lateral com rolagem vertical no computador; no celular permanece com navegação horizontal.
+- Ícones dos indicadores da Visão Geral levam às telas correspondentes.
+- Indicadores de Metas levam à tabela de metas; Consumo acumulado abre Consumo de água no mês correspondente.
+- Indicadores de Alertas filtram por nível (Baixo, Médio, Alto e Crítico), com opção de clicar novamente para remover o filtro.
+- Indicadores de Inspeções abrem Alertas, a tabela de inspeções, ou filtram concluídas/canceladas.
+- Histórico de consumo mostra diferença em reais e percentual entre contas consecutivas da mesma unidade.
+- Alvos clicáveis com área de toque maior e foco visível para teclado.
+
+ALTERAÇÕES NO BACKEND
+- Estado do simulador salvo no banco por empresa, compartilhado entre dispositivos.
+- Um worker no backend executa a simulação, evitando que cada navegador crie leituras independentemente.
+- A interface consulta o estado compartilhado a cada 5 segundos. Sem sinal de navegador ativo por 3 minutos, a execução é pausada para evitar simulação abandonada.
+- O estado do simulador é criado automaticamente na inicialização do servidor. A carga SQL também cria a tabela se ela ainda não existir.
+- `db.js` permite recuperação de chave pública somente em conexões locais localhost/127.0.0.1 sem SSL; não ativa essa opção no Render/TiDB com SSL.
+
+CARGA COMPLEMENTAR: Aqualyse_carga_complementar_2026.sql
+- Completa leituras de outubro (dias 8–31) e novembro (dias 1–30) para hidrômetros ativos da demonstração.
+- Acrescenta 12 alertas em setembro: 3 de cada nível (Baixo, Médio, Alto e Crítico).
+- Acrescenta 9 inspeções com situações variadas e 9 tarefas ao longo de setembro.
+- Acrescenta as contas demonstrativas de novembro às três unidades com histórico mensal.
+- Para a unidade 1, consumo agregado passa de 1.350 m³ em outubro para 1.053 m³ em novembro, redução de 22%.
+- A conta da mesma unidade passa de R$ 11.812,50 para R$ 9.208,75, redução de R$ 2.603,75 (aprox. 22,04%).
+- O script usa `INSERT IGNORE`/`NOT EXISTS` para não repetir os dados já carregados e NÃO apaga nem recria o banco.
+
+ORDEM SEGURA PARA PUBLICAÇÃO
+1. Faça backup completo do banco TiDB Cloud.
+2. Confira que a conexão do MySQL Workbench é o TiDB Cloud e que o schema `gestao_agua` está selecionado.
+3. Execute somente `Aqualyse_carga_complementar_2026.sql`. NÃO execute `gestao_agua.sql` no banco hospedado: ele apaga e recria o schema.
+4. Envie os arquivos do projeto ao GitHub (`main`) para o Render publicar o código atualizado.
+5. Teste a Visão Geral selecionando setembro/2026, Consumo selecionando novembro/2026, histórico financeiro e simulador em dois dispositivos.
+
+VALIDAÇÃO REALIZADA NESTE PACOTE
+- `node --check` passou para `server.js`, `db.js`, `simulador.js`, `public/app.js` e scripts JavaScript.
+- Foram conferidos por análise os 378 novos registros de leitura, ausência de IDs externos duplicados e redução de 22% na unidade 1.
+- O banco TiDB/Render não foi acessado, a carga SQL não foi executada e o deploy não foi realizado. Faça o backup e siga a publicação passo a passo.
